@@ -9,26 +9,45 @@ use std::path::{Path, PathBuf};
 pub struct RingLogTailer {
     path: PathBuf,
     offset: u64,
+    file_id: Option<(u64, u64)>,
     capacity: usize,
     buf: VecDeque<String>,
     dropped: u64,
 }
 
+#[cfg(unix)]
+fn file_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
 impl RingLogTailer {
     pub fn new(path: impl Into<PathBuf>, capacity: usize, start_at_end: bool) -> Self {
         let path = path.into();
+        let meta = std::fs::metadata(&path).ok();
         let offset = if start_at_end {
-            std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+            meta.as_ref().map(|m| m.len()).unwrap_or(0)
         } else {
             0
         };
+        let file_id = meta.as_ref().and_then(file_identity);
         Self {
             path,
             offset,
+            file_id,
             capacity: capacity.max(1),
             buf: VecDeque::with_capacity(capacity.min(1024)),
             dropped: 0,
         }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn source(&self) -> String {
@@ -44,10 +63,15 @@ impl RingLogTailer {
             return;
         };
         let file_len = meta.len();
-        if file_len < self.offset {
-            // File was truncated or rotated.
+        let current_id = file_identity(&meta);
+        if self.file_id.is_some() && current_id != self.file_id {
+            // File was rotated (rename + recreate).
+            self.offset = 0;
+        } else if file_len < self.offset {
+            // File was truncated in-place.
             self.offset = 0;
         }
+        self.file_id = current_id;
         if file_len == self.offset {
             return;
         }
@@ -146,5 +170,39 @@ mod tests {
         assert_eq!(batch2.lines, vec!["event-6"]);
 
         let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_inode_log_rotation() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let log_path = std::env::temp_dir().join(format!("nanopulse_rot_test_{unique}.log"));
+        {
+            let mut f = File::create(&log_path).unwrap();
+            writeln!(f, "old-1").unwrap();
+        }
+
+        let mut tailer = RingLogTailer::new(&log_path, 10, false);
+        tailer.poll();
+        let b1 = tailer.drain_batch(10).unwrap();
+        assert_eq!(b1.lines, vec!["old-1"]);
+
+        // Simulate rename + recreate with a larger new file than old offset
+        let rotated_path = std::env::temp_dir().join(format!("nanopulse_rot_test_{unique}.log.1"));
+        std::fs::rename(&log_path, &rotated_path).unwrap();
+        {
+            let mut f = File::create(&log_path).unwrap();
+            writeln!(f, "new-line-longer-than-old-1").unwrap();
+        }
+
+        tailer.poll();
+        let b2 = tailer.drain_batch(10).unwrap();
+        assert_eq!(b2.lines, vec!["new-line-longer-than-old-1"]);
+
+        let _ = std::fs::remove_file(&log_path);
+        let _ = std::fs::remove_file(&rotated_path);
     }
 }

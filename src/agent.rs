@@ -5,18 +5,24 @@ use crate::crypto::handshake;
 use crate::prom::serve_prometheus;
 use crate::protocol::{read_raw_frame, write_raw_frame, Message, TelemetrySnapshot};
 use anyhow::Result;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{broadcast, RwLock};
+use tokio::time::timeout;
 use tracing::{error, info, warn};
 use zeroize::Zeroizing;
 
+const LOG_DISCOVERY_INTERVAL: Duration = Duration::from_secs(10);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 pub struct AgentConfig {
     pub bind: String,
-    pub secret: String,
+    pub secret: Zeroizing<Vec<u8>>,
     pub interval_ms: u64,
     pub proc_root: PathBuf,
     pub cgroup_root: PathBuf,
@@ -25,6 +31,38 @@ pub struct AgentConfig {
     pub log_ring_capacity: usize,
     pub unix_sock: Option<PathBuf>,
     pub prom_bind: Option<String>,
+}
+
+fn current_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 pub async fn run_agent(cfg: AgentConfig) -> Result<()> {
@@ -58,16 +96,19 @@ pub async fn run_agent(cfg: AgentConfig) -> Result<()> {
         let proc_root = cfg.proc_root.clone();
         let cgroup_root = cfg.cgroup_root.clone();
         let nucleus_dir = cfg.nucleus_state_dir.clone();
-        let log_paths = discover_log_paths(&cfg.log_files);
+        let extra_logs = cfg.log_files.clone();
         let ring_cap = cfg.log_ring_capacity;
 
         tokio::spawn(async move {
             let mut host = HostCollector::new(&proc_root, 8);
             let cgroup = CgroupCollector::new(&cgroup_root, &proc_root, &nucleus_dir);
-            let mut tailers: Vec<RingLogTailer> = log_paths
+            let mut tailers: Vec<RingLogTailer> = discover_log_paths(&extra_logs)
                 .into_iter()
                 .map(|p| RingLogTailer::new(p, ring_cap, true))
                 .collect();
+            let mut tracked_paths: HashSet<PathBuf> =
+                tailers.iter().map(|t| t.path().to_path_buf()).collect();
+            let mut last_discovery = Instant::now();
 
             let mut ticker = tokio::time::interval(interval);
             loop {
@@ -104,6 +145,17 @@ pub async fn run_agent(cfg: AgentConfig) -> Result<()> {
                 }
                 let _ = tx_col.send(Message::Snapshot(snap));
 
+                // Periodically discover newly created log files (e.g. new Conveyor pipelines)
+                if last_discovery.elapsed() >= LOG_DISCOVERY_INTERVAL {
+                    last_discovery = Instant::now();
+                    for path in discover_log_paths(&extra_logs) {
+                        if tracked_paths.insert(path.clone()) {
+                            info!("Discovered new log file to tail: {}", path.display());
+                            tailers.push(RingLogTailer::new(path, ring_cap, false));
+                        }
+                    }
+                }
+
                 for tailer in &mut tailers {
                     tailer.poll();
                     if let Some(batch) = tailer.drain_batch(100) {
@@ -120,19 +172,38 @@ pub async fn run_agent(cfg: AgentConfig) -> Result<()> {
         cfg.bind
     );
 
-    let secret = Arc::new(Zeroizing::new(cfg.secret.into_bytes()));
+    let secret = Arc::new(cfg.secret);
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+
     loop {
-        let (stream, addr) = listener.accept().await?;
-        let _ = stream.set_nodelay(true);
-        let sec = secret.clone();
-        let rx = tx.subscribe();
-        let latest_snap = latest.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle_encrypted_client(stream, &sec, rx, latest_snap).await {
-                warn!("Client {} disconnected: {}", addr, e);
+        tokio::select! {
+            _ = &mut shutdown => {
+                info!("Shutdown signal received, cleaning up...");
+                break;
             }
-        });
+            accept_res = listener.accept() => {
+                let (stream, addr) = accept_res?;
+                let _ = stream.set_nodelay(true);
+                let sec = secret.clone();
+                let rx = tx.subscribe();
+                let latest_snap = latest.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_encrypted_client(stream, &sec, rx, latest_snap).await {
+                        warn!("Client {} disconnected: {}", addr, e);
+                    }
+                });
+            }
+        }
     }
+
+    if let Some(sock_path) = &cfg.unix_sock {
+        if sock_path.exists() {
+            let _ = std::fs::remove_file(sock_path);
+        }
+    }
+
+    Ok(())
 }
 
 async fn handle_encrypted_client<S>(
@@ -154,9 +225,15 @@ where
     }
 
     let mut include_logs = true;
+    let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
+    keepalive.tick().await;
 
     loop {
         tokio::select! {
+            _ = keepalive.tick() => {
+                let ct = enc.encrypt(&Message::Ping(current_timestamp_ms()).encode())?;
+                write_raw_frame(&mut writer, &ct).await?;
+            }
             msg_res = rx.recv() => {
                 match msg_res {
                     Ok(msg) => {
@@ -172,14 +249,20 @@ where
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-            frame_res = read_raw_frame(&mut reader) => {
-                let ct = frame_res?;
+            frame_res = timeout(IDLE_READ_TIMEOUT, read_raw_frame(&mut reader)) => {
+                let ct = match frame_res {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        anyhow::bail!("Client idle timeout after {:?}", IDLE_READ_TIMEOUT);
+                    }
+                };
                 let pt = dec.decrypt(&ct)?;
                 match Message::decode(&pt)? {
                     Message::Ping(ts) => {
                         let ct = enc.encrypt(&Message::Pong(ts).encode())?;
                         write_raw_frame(&mut writer, &ct).await?;
                     }
+                    Message::Pong(_) => {}
                     Message::Subscribe { include_logs: logs, .. } => {
                         include_logs = logs;
                     }

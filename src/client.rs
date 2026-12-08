@@ -9,23 +9,42 @@ use crossterm::{
 };
 use std::collections::VecDeque;
 use std::io::{self, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
+use zeroize::Zeroizing;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct TopConfig {
     pub connect: String,
-    pub secret: String,
+    pub secret: Zeroizing<Vec<u8>>,
     pub json: bool,
     pub include_logs: bool,
 }
 
-pub async fn run_top(cfg: TopConfig) -> Result<()> {
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&cfg.connect))
+fn current_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+async fn connect_and_subscribe(
+    cfg: &TopConfig,
+) -> Result<(
+    TcpStream,
+    crate::crypto::Encryptor,
+    crate::crypto::Decryptor,
+)> {
+    let mut stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(&cfg.connect))
         .await
         .with_context(|| format!("Timed out connecting to nanopulse agent at {}", cfg.connect))?
         .with_context(|| format!("Failed to connect to nanopulse agent at {}", cfg.connect))?;
     let _ = stream.set_nodelay(true);
-    let (mut enc, mut dec) = handshake(&mut stream, cfg.secret.as_bytes(), true).await?;
+    let (mut enc, dec) = handshake(&mut stream, &cfg.secret, true).await?;
 
     let sub = Message::Subscribe {
         include_logs: cfg.include_logs,
@@ -33,69 +52,149 @@ pub async fn run_top(cfg: TopConfig) -> Result<()> {
     };
     let ct = enc.encrypt(&sub.encode())?;
     write_raw_frame(&mut stream, &ct).await?;
+    Ok((stream, enc, dec))
+}
 
+pub async fn run_top(cfg: TopConfig) -> Result<()> {
     if cfg.json {
+        let (stream, mut enc, mut dec) = connect_and_subscribe(&cfg).await?;
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
+        keepalive.tick().await;
+
         loop {
-            let raw = read_raw_frame(&mut stream).await?;
-            let pt = dec.decrypt(&raw)?;
-            match Message::decode(&pt)? {
-                Message::Snapshot(s) => {
-                    println!("{}", serde_json::to_string(&s)?);
+            tokio::select! {
+                _ = keepalive.tick() => {
+                    let ct = enc.encrypt(&Message::Ping(current_timestamp_ms()).encode())?;
+                    write_raw_frame(&mut writer, &ct).await?;
                 }
-                Message::Logs(l) => {
-                    println!("{}", serde_json::to_string(&l)?);
+                frame_res = timeout(IDLE_READ_TIMEOUT, read_raw_frame(&mut reader)) => {
+                    let raw = frame_res
+                        .context("Timed out waiting for telemetry from agent")??;
+                    let pt = dec.decrypt(&raw)?;
+                    match Message::decode(&pt)? {
+                        Message::Snapshot(s) => {
+                            println!("{}", serde_json::to_string(&s)?);
+                        }
+                        Message::Logs(l) => {
+                            println!("{}", serde_json::to_string(&l)?);
+                        }
+                        Message::Ping(ts) => {
+                            let ct = enc.encrypt(&Message::Pong(ts).encode())?;
+                            write_raw_frame(&mut writer, &ct).await?;
+                        }
+                        _ => {}
+                    }
                 }
-                _ => {}
             }
         }
     } else {
-        run_tui(stream, dec).await
+        run_tui(&cfg).await
     }
 }
 
-async fn run_tui(mut stream: TcpStream, mut dec: crate::crypto::Decryptor) -> Result<()> {
+fn poll_quit_key(wait_ms: u64) -> Result<bool> {
+    while event::poll(Duration::from_millis(wait_ms))? {
+        if let Event::Key(k) = event::read()? {
+            if k.code == KeyCode::Char('q')
+                || (k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+async fn run_tui(cfg: &TopConfig) -> Result<()> {
     terminal::enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, terminal::EnterAlternateScreen, cursor::Hide)?;
 
     let mut latest_snap: Option<TelemetrySnapshot> = None;
     let mut recent_logs: VecDeque<String> = VecDeque::with_capacity(12);
+    let mut backoff_secs = 1u64;
 
-    let res = loop {
-        while event::poll(Duration::from_millis(10))? {
-            if let Event::Key(k) = event::read()? {
-                if k.code == KeyCode::Char('q')
-                    || (k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL))
-                {
-                    break;
-                }
+    let res: Result<()> = 'outer: loop {
+        let (stream, mut enc, mut dec) = match connect_and_subscribe(cfg).await {
+            Ok(conn) => {
+                backoff_secs = 1;
+                conn
             }
-        }
+            Err(e) => {
+                let msg = format!("Disconnected ({e:#}) — retrying in {backoff_secs}s...");
+                render_frame(&mut stdout, latest_snap.as_ref(), &recent_logs, Some(&msg))?;
+                let deadline = Instant::now() + Duration::from_secs(backoff_secs);
+                while Instant::now() < deadline {
+                    if poll_quit_key(50)? {
+                        break 'outer Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                backoff_secs = (backoff_secs * 2).min(10);
+                continue;
+            }
+        };
 
-        // Non-blocking check with short timeout so keyboard stays responsive
-        match tokio::time::timeout(Duration::from_millis(200), read_raw_frame(&mut stream)).await {
-            Ok(Ok(raw)) => {
-                let pt = match dec.decrypt(&raw) {
-                    Ok(p) => p,
-                    Err(e) => break Err(e),
-                };
-                match Message::decode(&pt)? {
-                    Message::Snapshot(s) => latest_snap = Some(s),
-                    Message::Logs(batch) => push_logs(&mut recent_logs, batch),
-                    _ => {}
-                }
-                render_frame(&mut stdout, latest_snap.as_ref(), &recent_logs)?;
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
+        keepalive.tick().await;
+        let mut last_rx = Instant::now();
+
+        loop {
+            if poll_quit_key(10)? {
+                break 'outer Ok(());
             }
-            Ok(Err(e)) => break Err(e),
-            Err(_) => {
-                // Timeout: poll keys again
-                if event::poll(Duration::from_millis(1))? {
-                    if let Event::Key(k) = event::read()? {
-                        if k.code == KeyCode::Char('q')
-                            || (k.code == KeyCode::Char('c')
-                                && k.modifiers.contains(KeyModifiers::CONTROL))
-                        {
-                            break Ok(());
+
+            if last_rx.elapsed() >= IDLE_READ_TIMEOUT {
+                let _ = render_frame(
+                    &mut stdout,
+                    latest_snap.as_ref(),
+                    &recent_logs,
+                    Some("Connection idle timeout — reconnecting..."),
+                );
+                break;
+            }
+
+            tokio::select! {
+                _ = keepalive.tick() => {
+                    let ct = match enc.encrypt(&Message::Ping(current_timestamp_ms()).encode()) {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    };
+                    if write_raw_frame(&mut writer, &ct).await.is_err() {
+                        break;
+                    }
+                }
+                frame_res = timeout(Duration::from_millis(200), read_raw_frame(&mut reader)) => {
+                    match frame_res {
+                        Ok(Ok(raw)) => {
+                            last_rx = Instant::now();
+                            let pt = match dec.decrypt(&raw) {
+                                Ok(p) => p,
+                                Err(_) => break,
+                            };
+                            match Message::decode(&pt) {
+                                Ok(Message::Snapshot(s)) => latest_snap = Some(s),
+                                Ok(Message::Logs(batch)) => push_logs(&mut recent_logs, batch),
+                                Ok(Message::Ping(ts)) => {
+                                    if let Ok(ct) = enc.encrypt(&Message::Pong(ts).encode()) {
+                                        let _ = write_raw_frame(&mut writer, &ct).await;
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(_) => break,
+                            }
+                            render_frame(
+                                &mut stdout,
+                                latest_snap.as_ref(),
+                                &recent_logs,
+                                None,
+                            )?;
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_) => {
+                            // Short read poll timeout; loop back to check keys
                         }
                     }
                 }
@@ -146,8 +245,12 @@ fn render_frame(
     out: &mut io::Stdout,
     snap: Option<&TelemetrySnapshot>,
     logs: &VecDeque<String>,
+    status_msg: Option<&str>,
 ) -> Result<()> {
     execute!(out, cursor::MoveTo(0, 0), terminal::Clear(ClearType::All))?;
+    if let Some(status) = status_msg {
+        write!(out, "[STATUS] {status}\r\n")?;
+    }
     let Some(s) = snap else {
         write!(
             out,
@@ -203,7 +306,7 @@ fn render_frame(
         )?;
     }
 
-    write!(out, "\r\nTOP PROCESSES:\r\n")?;
+    write!(out, "\r\nTOP PROCESSES:\r\n",)?;
     write!(
         out,
         "  {:>7} {:<20} {:>7} {:>10}\r\n",
@@ -222,8 +325,8 @@ fn render_frame(
 
     if !logs.is_empty() {
         write!(out, "\r\nRECENT LOGS:\r\n")?;
-        for line in logs {
-            write!(out, "  {}\r\n", line)?;
+        for l in logs {
+            write!(out, "  {l}\r\n")?;
         }
     }
 

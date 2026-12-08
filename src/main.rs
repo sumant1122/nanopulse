@@ -6,11 +6,13 @@ mod prom;
 mod protocol;
 
 use agent::{run_agent, AgentConfig};
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use client::{run_top, TopConfig};
 use rand::RngCore;
+use std::fs;
 use std::path::PathBuf;
+use zeroize::Zeroizing;
 
 #[derive(Parser)]
 #[command(
@@ -32,8 +34,12 @@ enum Commands {
         bind: String,
 
         /// Shared secret token for 1-RTT X25519 + HMAC-SHA256 authentication
-        #[arg(long, env = "NANOPULSE_SECRET", default_value = "nanopulse-dev-secret")]
-        secret: String,
+        #[arg(long, env = "NANOPULSE_SECRET")]
+        secret: Option<String>,
+
+        /// Path to file containing shared secret token
+        #[arg(long)]
+        secret_file: Option<PathBuf>,
 
         /// Collection & broadcast interval in milliseconds
         #[arg(long, default_value_t = 1000)]
@@ -75,8 +81,12 @@ enum Commands {
         connect: String,
 
         /// Shared secret token
-        #[arg(long, env = "NANOPULSE_SECRET", default_value = "nanopulse-dev-secret")]
-        secret: String,
+        #[arg(long, env = "NANOPULSE_SECRET")]
+        secret: Option<String>,
+
+        /// Path to file containing shared secret token
+        #[arg(long)]
+        secret_file: Option<PathBuf>,
 
         /// Emit newline-delimited JSON instead of interactive TUI
         #[arg(long)]
@@ -91,6 +101,42 @@ enum Commands {
     Keygen,
 }
 
+fn resolve_secret(
+    secret_arg: Option<String>,
+    secret_file: Option<PathBuf>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    if let Some(path) = secret_file {
+        let content = fs::read_to_string(&path)
+            .with_context(|| format!("Failed to read secret file at {:?}", path))?;
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            bail!("Secret file is empty");
+        }
+        return Ok(Zeroizing::new(trimmed.as_bytes().to_vec()));
+    }
+
+    if let Some(secret) = secret_arg {
+        let trimmed = secret.trim();
+        if trimmed.is_empty() {
+            bail!("Secret cannot be empty");
+        }
+        return Ok(Zeroizing::new(trimmed.as_bytes().to_vec()));
+    }
+
+    if let Some(home) = std::env::var_os("HOME") {
+        let default_file = PathBuf::from(home).join(".nanopulse").join("secret");
+        if default_file.exists() {
+            let content = fs::read_to_string(&default_file)?;
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                return Ok(Zeroizing::new(trimmed.as_bytes().to_vec()));
+            }
+        }
+    }
+
+    bail!("No secret provided. Generate one with `nanopulse keygen` and pass --secret, --secret-file, or NANOPULSE_SECRET");
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -102,6 +148,7 @@ async fn main() -> Result<()> {
         Commands::Agent {
             bind,
             secret,
+            secret_file,
             interval_ms,
             proc_root,
             cgroup_root,
@@ -111,9 +158,10 @@ async fn main() -> Result<()> {
             unix_sock,
             prom_bind,
         } => {
+            let secret_bytes = resolve_secret(secret, secret_file)?;
             run_agent(AgentConfig {
                 bind,
-                secret,
+                secret: secret_bytes,
                 interval_ms,
                 proc_root,
                 cgroup_root,
@@ -128,12 +176,14 @@ async fn main() -> Result<()> {
         Commands::Top {
             connect,
             secret,
+            secret_file,
             json,
             no_logs,
         } => {
+            let secret_bytes = resolve_secret(secret, secret_file)?;
             run_top(TopConfig {
                 connect,
-                secret,
+                secret: secret_bytes,
                 json,
                 include_logs: !no_logs,
             })
