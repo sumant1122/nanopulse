@@ -18,6 +18,7 @@ pub enum ContainerRuntime {
     Docker = 2,
     Containerd = 3,
     Other = 4,
+    Podman = 5,
 }
 
 impl ContainerRuntime {
@@ -26,6 +27,7 @@ impl ContainerRuntime {
             1 => Self::Nucleus,
             2 => Self::Docker,
             3 => Self::Containerd,
+            5 => Self::Podman,
             _ => Self::Other,
         }
     }

@@ -96,7 +96,7 @@ impl CgroupCollector {
         out: &mut Vec<ContainerMetrics>,
         depth: usize,
     ) {
-        if depth > 3 {
+        if depth > 6 {
             return;
         }
         let Ok(entries) = fs::read_dir(dir) else {
@@ -125,15 +125,19 @@ impl CgroupCollector {
                         status: "running".to_string(),
                     });
                 }
-            } else if name == "system.slice"
-                || name == "docker"
-                || name == "containerd"
-                || name == "nucleus"
-            {
+            } else if should_recurse_cgroup_dir(&name) {
                 self.scan_runtime_cgroups(&path, seen, out, depth + 1);
             }
         }
     }
+}
+
+fn should_recurse_cgroup_dir(name: &str) -> bool {
+    matches!(
+        name,
+        "system.slice" | "machine.slice" | "user.slice" | "docker" | "containerd" | "nucleus"
+    ) || (name.starts_with("user-") && name.ends_with(".slice"))
+        || (name.starts_with("user@") && name.ends_with(".service"))
 }
 
 fn classify_cgroup_dir(name: &str) -> Option<(ContainerRuntime, String)> {
@@ -144,6 +148,13 @@ fn classify_cgroup_dir(name: &str) -> Option<(ContainerRuntime, String)> {
     if let Some(rest) = name.strip_prefix("cri-containerd-") {
         let id = rest.strip_suffix(".scope").unwrap_or(rest).to_string();
         return Some((ContainerRuntime::Containerd, id));
+    }
+    if let Some(rest) = name.strip_prefix("libpod-") {
+        if rest.starts_with("conmon-") {
+            return None;
+        }
+        let id = rest.strip_suffix(".scope").unwrap_or(rest).to_string();
+        return Some((ContainerRuntime::Podman, id));
     }
     if name.len() == 64 && name.chars().all(|c| c.is_ascii_hexdigit()) {
         return Some((ContainerRuntime::Docker, name.to_string()));
@@ -278,6 +289,61 @@ mod tests {
             .unwrap();
         assert_eq!(dock.cpu_usage_usec, 99_000);
         assert_eq!(dock.pids_current, 3);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_podman_rootful_and_rootless_cgroup_v2_collection() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("nanopulse_podman_test_{unique}"));
+        let proc_root = root.join("proc");
+        let cg_root = root.join("cgroup");
+        let nuc_dir = root.join("nucleus_state");
+
+        // Rootful Podman under machine.slice, plus a conmon scope that should be ignored
+        let rootful_cg = cg_root.join("machine.slice/libpod-1111222233334444.scope");
+        let conmon_cg = cg_root.join("machine.slice/libpod-conmon-1111222233334444.scope");
+        // Rootless Podman under user.slice/user-1000.slice/user@1000.service/user.slice
+        let rootless_cg = cg_root.join(
+            "user.slice/user-1000.slice/user@1000.service/user.slice/libpod-aaaabbbbccccdddd.scope",
+        );
+
+        fs::create_dir_all(&proc_root).unwrap();
+        fs::create_dir_all(&nuc_dir).unwrap();
+        fs::create_dir_all(&rootful_cg).unwrap();
+        fs::create_dir_all(&conmon_cg).unwrap();
+        fs::create_dir_all(&rootless_cg).unwrap();
+
+        fs::write(rootful_cg.join("cpu.stat"), "usage_usec 250000\n").unwrap();
+        fs::write(rootful_cg.join("memory.current"), "4194304\n").unwrap();
+        fs::write(rootful_cg.join("pids.current"), "2\n").unwrap();
+
+        fs::write(conmon_cg.join("cpu.stat"), "usage_usec 999\n").unwrap();
+
+        fs::write(
+            rootless_cg.join("cpu.stat"),
+            "usage_usec 500000\nnr_throttled 4\nthrottled_usec 12000\n",
+        )
+        .unwrap();
+        fs::write(rootless_cg.join("memory.current"), "8388608\n").unwrap();
+        fs::write(rootless_cg.join("pids.current"), "5\n").unwrap();
+
+        let collector = CgroupCollector::new(&cg_root, &proc_root, &nuc_dir);
+        let containers = collector.collect();
+        assert_eq!(containers.len(), 2);
+        assert!(containers
+            .iter()
+            .all(|c| c.runtime == ContainerRuntime::Podman));
+        assert!(containers
+            .iter()
+            .any(|c| c.id == "111122223333" && c.cpu_usage_usec == 250_000));
+        assert!(containers
+            .iter()
+            .any(|c| c.id == "aaaabbbbcccc" && c.nr_throttled == 4 && c.pids_current == 5));
 
         let _ = fs::remove_dir_all(&root);
     }

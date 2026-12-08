@@ -25,7 +25,7 @@
 - **Tiny Footprint:** ~3.2 MB Resident Memory (RSS) with zero runtime C dependencies.
 - **Zero-Dependency Collectors:** Reads Linux `/proc` and `cgroup v2` directly—no heavy daemons, no Docker socket polling overhead.
 - **1-RTT Encrypted Streaming:** Ephemeral X25519 key exchange + constant-time HMAC-SHA256 authentication + ChaCha20-Poly1305 AEAD, with 20s keepalives and auto-reconnecting `top` TUI.
-- **Container-Aware:** First-class support for **Nucleus** containers and standard **Docker/containerd** cgroup v2 hierarchies.
+- **Container-Aware:** First-class support for **Nucleus** containers, **Podman** (rootful & rootless `libpod-*`), and standard **Docker/containerd** cgroup v2 hierarchies.
 - **Backpressure-Safe Log Tailing:** Ring-buffered log tailer with drop counters, dynamic new-file discovery, and inode-aware log rotation so slow clients never cause memory spikes.
 - **Flexible Consumers:** Built-in `nanopulse top` TUI, `--json` newline-delimited stream, local Unix socket for **[perfdeck](https://github.com/sumant1122/perfdeck)**, and optional Prometheus `/metrics`.
 
