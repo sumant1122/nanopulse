@@ -6,6 +6,8 @@
 
 **nanopulse** is an ultra-lightweight, unified **Node & Container Telemetry Agent** written in Rust. It collects host metrics (`/proc`), container metrics (`cgroup v2` for [Nucleus](https://github.com/sumant1122/Nucleus) and Docker/containerd), and ring-buffered logs ([Conveyor](https://github.com/sumant1122/Conveyor) and custom files), streaming them over a **1-RTT X25519 + ChaCha20-Poly1305** encrypted channel in ~3 MB of RAM.
 
+![nanopulse live telemetry TUI](assets/demo.png)
+
 ---
 
 ## Table of Contents
